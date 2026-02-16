@@ -2,16 +2,14 @@
 //  BackendService.swift
 //  SwapCloset
 //
-//  Add FirebaseFirestore and FirebaseStorage to your target.
+//  Uses Supabase (Postgres + Storage). Run the SQL in SUPABASE_SETUP.md to create tables.
 //
 
 import Foundation
 import SwiftUI
+import Supabase
 
-#if canImport(FirebaseFirestore)
-import FirebaseFirestore
-import FirebaseStorage
-#endif
+// MARK: - DTOs (snake_case for Supabase PostgREST)
 
 struct UserProfileDTO: Codable {
     var userId: String
@@ -23,9 +21,22 @@ struct UserProfileDTO: Codable {
     var location: String?
     var hasCompletedOnboarding: Bool?
     var createdAt: Date
+
+    enum CodingKeys: String, CodingKey {
+        case userId = "user_id"
+        case username
+        case displayName = "display_name"
+        case email
+        case avatarColor = "avatar_color"
+        case avatarURL = "avatar_url"
+        case location
+        case hasCompletedOnboarding = "has_completed_onboarding"
+        case createdAt = "created_at"
+    }
 }
 
 struct ClosetItemDTO: Codable {
+    var userId: String
     var itemId: String
     var title: String
     var brand: String?
@@ -37,6 +48,21 @@ struct ClosetItemDTO: Codable {
     var description: String?
     var isAvailable: Bool
     var createdAt: Date
+
+    enum CodingKeys: String, CodingKey {
+        case userId = "user_id"
+        case itemId = "item_id"
+        case title
+        case brand
+        case size
+        case condition
+        case category
+        case estimatedValue = "estimated_value"
+        case imageURL = "image_url"
+        case description
+        case isAvailable = "is_available"
+        case createdAt = "created_at"
+    }
 }
 
 struct TradeDTO: Codable {
@@ -48,24 +74,30 @@ struct TradeDTO: Codable {
     var itemIdsFromThem: [String]
     var status: String
     var createdAt: Date
+
+    enum CodingKeys: String, CodingKey {
+        case tradeId = "trade_id"
+        case tradeNumber = "trade_number"
+        case fromUserId = "from_user_id"
+        case toUserId = "to_user_id"
+        case itemIdsFromMe = "item_ids_from_me"
+        case itemIdsFromThem = "item_ids_from_them"
+        case status
+        case createdAt = "created_at"
+    }
 }
+
+// MARK: - BackendService
 
 final class BackendService: ObservableObject {
     static let shared = BackendService()
-    
-    #if canImport(FirebaseFirestore)
-    private let db = Firestore.firestore()
-    private let storage = Storage.storage()
-    #endif
-    
+    private let client = SupabaseConfig.client
+
     private init() {}
-    
+
     func createUserIfNeeded(userId: String, email: String?, username: String, displayName: String) async throws {
-        #if canImport(FirebaseFirestore)
-        let ref = db.collection("users").document(userId)
-        let existing = try await ref.getDocument()
-        guard !existing.exists else { return }
-        let dto = UserProfileDTO(
+        if let _ = try await fetchUserProfile(userId: userId) { return }
+        let row = UserProfileDTO(
             userId: userId,
             username: username,
             displayName: displayName,
@@ -76,71 +108,68 @@ final class BackendService: ObservableObject {
             hasCompletedOnboarding: false,
             createdAt: Date()
         )
-        try ref.setData(from: dto)
-        #endif
+        try await client.from("profiles").insert(row).execute()
     }
-    
+
     func fetchUserProfile(userId: String) async throws -> UserProfileDTO? {
-        #if canImport(FirebaseFirestore)
-        let doc = try await db.collection("users").document(userId).getDocument()
-        return try doc.data(as: UserProfileDTO.self)
-        #else
-        return nil
-        #endif
+        let rows: [UserProfileDTO] = try await client.from("profiles")
+            .select()
+            .eq("user_id", value: userId)
+            .limit(1)
+            .execute()
+            .value
+        return rows.first
     }
-    
+
     func updateUserProfile(userId: String, username: String?, displayName: String?, avatarURL: String?, location: String?) async throws {
-        #if canImport(FirebaseFirestore)
-        var data: [String: Any] = [:]
-        if let u = username { data["username"] = u }
-        if let d = displayName { data["displayName"] = d }
-        if let a = avatarURL { data["avatarURL"] = a }
-        if let l = location { data["location"] = l }
-        guard !data.isEmpty else { return }
-        try await db.collection("users").document(userId).updateData(data)
-        #endif
+        struct ProfileUpdate: Encodable {
+            let username: String?
+            let display_name: String?
+            let avatar_url: String?
+            let location: String?
+            enum CodingKeys: String, CodingKey { case username, display_name, avatar_url, location }
+            func encode(to encoder: Encoder) throws {
+                var c = encoder.container(keyedBy: CodingKeys.self)
+                if let u = username { try c.encode(u, forKey: .username) }
+                if let d = display_name { try c.encode(d, forKey: .display_name) }
+                if let a = avatar_url { try c.encode(a, forKey: .avatar_url) }
+                if let l = location { try c.encode(l, forKey: .location) }
+            }
+        }
+        let payload = ProfileUpdate(username: username, display_name: displayName, avatar_url: avatarURL, location: location)
+        try await client.from("profiles").update(payload).eq("user_id", value: userId).execute()
     }
-    
+
     func uploadProfileImage(userId: String, imageData: Data) async throws -> String {
-        #if canImport(FirebaseFirestore)
-        // Unique path per upload so the new URL isn't cached and the new photo shows immediately
         let filename = "\(userId)_\(Int(Date().timeIntervalSince1970)).jpg"
-        let ref = storage.reference().child("profiles/\(filename)")
-        let metadata = StorageMetadata()
-        metadata.contentType = "image/jpeg"
-        _ = try await ref.putDataAsync(imageData, metadata: metadata)
-        return try await ref.downloadURL().absoluteString
-        #else
-        return ""
-        #endif
+        let path = "profiles/\(filename)"
+        _ = try await client.storage.from("profiles").upload(path, data: imageData, options: FileOptions(contentType: "image/jpeg"))
+        let url = try client.storage.from("profiles").getPublicURL(path: path)
+        return url.absoluteString
     }
-    
+
     func setOnboardingCompleted(userId: String) async throws {
-        #if canImport(FirebaseFirestore)
-        try await db.collection("users").document(userId).updateData(["hasCompletedOnboarding": true])
-        #endif
+        struct OnboardingUpdate: Encodable {
+            let has_completed_onboarding: Bool
+        }
+        try await client.from("profiles").update(OnboardingUpdate(has_completed_onboarding: true)).eq("user_id", value: userId).execute()
     }
-    
+
     func uploadClosetImage(userId: String, itemId: String, imageData: Data) async throws -> String {
-        #if canImport(FirebaseFirestore)
-        let ref = storage.reference().child("closet/\(userId)/\(itemId).jpg")
-        let metadata = StorageMetadata()
-        metadata.contentType = "image/jpeg"
-        _ = try await ref.putDataAsync(imageData, metadata: metadata)
-        return try await ref.downloadURL().absoluteString
-        #else
-        return ""
-        #endif
+        let path = "\(userId)/\(itemId).jpg"
+        _ = try await client.storage.from("closet").upload(path, data: imageData, options: FileOptions(contentType: "image/jpeg"))
+        let url = try client.storage.from("closet").getPublicURL(path: path)
+        return url.absoluteString
     }
-    
+
     func addClosetItem(userId: String, item: ClosetItem, imageData: Data?, imageURL: String?) async throws {
-        #if canImport(FirebaseFirestore)
         let itemId = item.id.uuidString
         var url = imageURL
         if let data = imageData {
             url = try await uploadClosetImage(userId: userId, itemId: itemId, imageData: data)
         }
-        let dto = ClosetItemDTO(
+        let row = ClosetItemDTO(
+            userId: userId,
             itemId: itemId,
             title: item.title,
             brand: item.brand,
@@ -153,24 +182,23 @@ final class BackendService: ObservableObject {
             isAvailable: item.isAvailable,
             createdAt: Date()
         )
-        try db.collection("users").document(userId).collection("closet").document(itemId).setData(from: dto)
-        #endif
+        try await client.from("closet_items").insert(row).execute()
     }
-    
+
     func fetchClosetItems(userId: String) async throws -> [ClosetItemDTO] {
-        #if canImport(FirebaseFirestore)
-        let snap = try await db.collection("users").document(userId).collection("closet").order(by: "createdAt", descending: true).getDocuments()
-        return snap.documents.compactMap { try? $0.data(as: ClosetItemDTO.self) }
-        #else
-        return []
-        #endif
+        let rows: [ClosetItemDTO] = try await client.from("closet_items")
+            .select()
+            .eq("user_id", value: userId)
+            .order("created_at", ascending: false)
+            .execute()
+            .value
+        return rows
     }
-    
+
     func createTrade(fromUserId: String, toUserId: String, itemsFromMe: [ClosetItem], itemsFromThem: [ClosetItem]) async throws -> String {
-        #if canImport(FirebaseFirestore)
         let tradeId = UUID().uuidString
         let tradeNumber = String(Int.random(in: 1000...9999))
-        let dto = TradeDTO(
+        let row = TradeDTO(
             tradeId: tradeId,
             tradeNumber: tradeNumber,
             fromUserId: fromUserId,
@@ -180,35 +208,19 @@ final class BackendService: ObservableObject {
             status: TradeStatus.pending.rawValue,
             createdAt: Date()
         )
-        try db.collection("trades").document(tradeId).setData(from: dto)
+        try await client.from("trades").insert(row).execute()
         return tradeNumber
-        #else
-        return String(Int.random(in: 1000...9999))
-        #endif
     }
-    
+
     func fetchTrades(userId: String) async throws -> [TradeDTO] {
-        #if canImport(FirebaseFirestore)
-        let snap = try await db.collection("trades").whereField("fromUserId", isEqualTo: userId).getDocuments()
-        let snap2 = try await db.collection("trades").whereField("toUserId", isEqualTo: userId).getDocuments()
-        let set = Set(snap.documents.map(\.documentID) + snap2.documents.map(\.documentID))
-        var all: [TradeDTO] = []
-        for id in set {
-            if let doc = try? await db.collection("trades").document(id).getDocument(),
-               let dto = try? doc.data(as: TradeDTO.self) { all.append(dto) }
-        }
-        return all.sorted { $0.createdAt > $1.createdAt }
-        #else
-        return []
-        #endif
+        let from: [TradeDTO] = try await client.from("trades").select().eq("from_user_id", value: userId).execute().value
+        let to: [TradeDTO] = try await client.from("trades").select().eq("to_user_id", value: userId).execute().value
+        let byId: [String: TradeDTO] = Dictionary(uniqueKeysWithValues: (from + to).map { ($0.tradeId, $0) })
+        return byId.values.sorted { $0.createdAt > $1.createdAt }
     }
-    
+
     func fetchDiscoverUsers(limit: Int) async throws -> [UserProfileDTO] {
-        #if canImport(FirebaseFirestore)
-        let snap = try await db.collection("users").limit(to: limit).getDocuments()
-        return snap.documents.compactMap { try? $0.data(as: UserProfileDTO.self) }
-        #else
-        return []
-        #endif
+        let rows: [UserProfileDTO] = try await client.from("profiles").select().limit(limit).execute().value
+        return rows
     }
 }

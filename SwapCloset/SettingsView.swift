@@ -134,11 +134,13 @@ struct SettingsView: View {
     }
     
     private func signOut() {
-        do {
-            try auth.signOut()
-            dismiss()
-        } catch {
-            // Could show error
+        Task {
+            do {
+                try await auth.signOut()
+                await MainActor.run { dismiss() }
+            } catch {
+                // Could show error
+            }
         }
     }
     

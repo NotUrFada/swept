@@ -2,113 +2,94 @@
 //  AuthService.swift
 //  SwapCloset
 //
+//  Uses Supabase Auth. Configure SupabaseConfig with your project URL and anon key.
+//
 
 import Foundation
 import SwiftUI
-
-// Add Firebase SDK via Xcode: File > Add Package Dependencies > https://github.com/firebase/firebase-ios-sdk
-// Then add FirebaseAuth to your target.
-#if canImport(FirebaseAuth)
-import FirebaseAuth
-#endif
+import Supabase
 
 final class AuthService: ObservableObject {
     static let shared = AuthService()
-    
+
     @Published var currentUserId: String?
     @Published var isLoggedIn: Bool = false
     @Published var isLoading: Bool = false
     @Published var errorMessage: String?
-    
-    /// Call this from the UI when sign-in/sign-up throws to show a user-friendly message.
+
+    private let client = SupabaseConfig.client
+    private var authTask: Task<Void, Never>?
+
     func setErrorMessage(from error: Error) {
         let message = Self.userFriendlyMessage(for: error)
         DispatchQueue.main.async { [weak self] in
             self?.errorMessage = message
         }
     }
-    
-    /// Converts Firebase (and other) errors into a short, user-visible message.
+
     static func userFriendlyMessage(for error: Error) -> String {
         let ns = error as NSError
-        // Use underlying error description if present (often more specific)
-        if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError {
-            let underlyingDesc = underlying.localizedDescription
-            if !underlyingDesc.isEmpty, !underlyingDesc.lowercased().contains("internal error") {
-                return underlyingDesc
-            }
+        if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError,
+           !underlying.localizedDescription.isEmpty {
+            return underlying.localizedDescription
         }
-        if let reason = ns.localizedFailureReason, !reason.isEmpty {
-            return reason
-        }
+        if let reason = ns.localizedFailureReason, !reason.isEmpty { return reason }
         let desc = ns.localizedDescription
-        // Map generic Firebase "internal error" to actionable hint
-        if desc.lowercased().contains("internal error") {
-            return "Sign-in failed. In Firebase Console go to Authentication → Sign-in method and turn on \"Email/Password\"."
+        if desc.lowercased().contains("invalid login") {
+            return "Invalid email or password."
+        }
+        if desc.lowercased().contains("already registered") {
+            return "An account with this email already exists. Try signing in."
         }
         return desc
     }
-    
+
     private init() {
-        #if canImport(FirebaseAuth)
-        Auth.auth().addStateDidChangeListener { [weak self] _, user in
-            DispatchQueue.main.async {
-                self?.currentUserId = user?.uid
-                self?.isLoggedIn = user != nil
+        authTask = Task { [weak self] in
+            guard let self else { return }
+            for await (_, session) in await client.auth.authStateChanges {
+                await MainActor.run {
+                    self.currentUserId = session?.user.id.uuidString
+                    self.isLoggedIn = session != nil
+                }
             }
         }
-        #else
-        currentUserId = UserDefaults.standard.string(forKey: "dev_user_id")
-        isLoggedIn = currentUserId != nil
-        #endif
     }
-    
+
+    deinit {
+        authTask?.cancel()
+    }
+
     func signUp(email: String, password: String) async throws {
         errorMessage = nil
         isLoading = true
         defer { DispatchQueue.main.async { [weak self] in self?.isLoading = false } }
-        
-        #if canImport(FirebaseAuth)
-        let result = try await Auth.auth().createUser(withEmail: email, password: password)
-        await MainActor.run { currentUserId = result.user.uid }
-        #else
-        let devId = UUID().uuidString
-        UserDefaults.standard.set(devId, forKey: "dev_user_id")
-        await MainActor.run { currentUserId = devId; isLoggedIn = true }
-        #endif
+        _ = try await client.auth.signUp(email: email, password: password)
+        if let session = try? await client.auth.session {
+            await MainActor.run { currentUserId = session.user.id.uuidString; isLoggedIn = true }
+        }
     }
-    
+
     func signIn(email: String, password: String) async throws {
         errorMessage = nil
         isLoading = true
         defer { DispatchQueue.main.async { [weak self] in self?.isLoading = false } }
-        
-        #if canImport(FirebaseAuth)
-        let result = try await Auth.auth().signIn(withEmail: email, password: password)
-        await MainActor.run { currentUserId = result.user.uid }
-        #else
-        if let devId = UserDefaults.standard.string(forKey: "dev_user_id") {
-            await MainActor.run { currentUserId = devId; isLoggedIn = true }
-        } else {
-            let devId = UUID().uuidString
-            UserDefaults.standard.set(devId, forKey: "dev_user_id")
-            await MainActor.run { currentUserId = devId; isLoggedIn = true }
+        _ = try await client.auth.signIn(email: email, password: password)
+        await MainActor.run {
+            currentUserId = (try? await client.auth.session)?.user.id.uuidString
+            isLoggedIn = currentUserId != nil
         }
-        #endif
     }
-    
-    func signOut() throws {
-        #if canImport(FirebaseAuth)
-        try Auth.auth().signOut()
-        #endif
-        UserDefaults.standard.removeObject(forKey: "dev_user_id")
-        currentUserId = nil
-        isLoggedIn = false
+
+    func signOut() async throws {
+        try await client.auth.signOut()
+        await MainActor.run {
+            currentUserId = nil
+            isLoggedIn = false
+        }
     }
-    
+
     func resetPassword(email: String) async throws {
-        #if canImport(FirebaseAuth)
-        try await Auth.auth().sendPasswordReset(withEmail: email)
-        #endif
+        try await client.auth.resetPasswordForEmail(email)
     }
 }

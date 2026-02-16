@@ -2,12 +2,10 @@
 //  AppDelegate.swift
 //  SwapCloset
 //
+//  Uses Supabase (see SupabaseConfig). No Firebase.
+//
 
 import UIKit
-
-#if canImport(FirebaseCore)
-import FirebaseCore
-#endif
 
 class AppDelegate: NSObject, UIApplicationDelegate {
 
@@ -15,9 +13,6 @@ class AppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
-        #if canImport(FirebaseCore)
-        FirebaseApp.configure()
-        #endif
         return true
     }
 }

@@ -4,6 +4,7 @@
 //
 
 import SwiftUI
+import Supabase
 
 @main
 struct SwapClosetApp: App {
@@ -41,6 +42,9 @@ struct SwapClosetApp: App {
                     appState.setCurrentUserId(id)
                     Task { await appState.loadFromBackend() }
                 }
+            }
+            .onOpenURL { url in
+                Task { await SupabaseConfig.client.auth.handle(url) }
             }
         }
     }
